@@ -44,6 +44,7 @@ class AgentResult:
     vote: str = ""
     conditions: str = ""
     error: str = ""
+    error_kind: str = ""
 
     @property
     def status(self) -> str:
@@ -61,6 +62,10 @@ class Decision:
     agents: dict[str, AgentResult]
 
 
+class ChatLimitError(RuntimeError):
+    """An app refused a run because the signed-in account hit a usage limit."""
+
+
 def result_markers(run_id: str) -> tuple[str, str]:
     return f"<<<MAGI-{run_id}-BEGIN>>>", f"<<<MAGI-{run_id}-END>>>"
 
@@ -68,9 +73,22 @@ def result_markers(run_id: str) -> tuple[str, str]:
 def build_agent_prompt(question: str, agent: str, run_id: str) -> str:
     info = AGENTS[agent]
     begin, end = result_markers(run_id)
+    gemini_marker_instruction = ""
+    if agent == "BALTHASAR-2":
+        gemini_marker_instruction = f"""GEMINI MARKER REQUIREMENT:
+This run's exact opening line, which you must copy as your first output line:
+{begin}
+This run's exact closing line, which you must copy as your final output line:
+{end}
+Do not omit, rename, or alter either line.
+The MAGI system cannot read your vote if either marker is missing.
+
+"""
     return f"""You are {info['title']}, one subsystem in a three-agent MAGI decision system.
 Your perspective: {info['personality']}
-Assess the question independently. Keep the answer concise and explain your reasoning briefly.
+Assess the question independently. Keep the ANSWER field to at most two short
+sentences and 60 words. Give the key reason and any necessary condition only;
+do not restate the question or add background.
 
 First decide whether the question is linguistically answerable with a direct yes/no:
 - YES_NO if a direct yes/no answer is natural.
@@ -82,36 +100,48 @@ For YES_NO questions, choose exactly one vote:
 - CONDITIONAL: it is yes only under stated conditions or the answer depends on conditions.
 For OPEN questions, use vote INFO. Do not force a yes/no vote.
 
-Return the result in exactly this structure. Keep each metadata value on one line. Put the explanation after ANSWER:.
-{begin}
-QUESTION_TYPE: YES_NO or OPEN
-VOTE: YES, NO, CONDITIONAL, or INFO
-CONDITIONS: none or a concise condition
-ANSWER:
-Your concise reasoning and answer.
-{end}
-
-Question:
+Question to assess:
 {question}
+
+{gemini_marker_instruction}OUTPUT FORMAT IS REQUIRED:
+Return only the block below: no introduction, markdown fence, or text after it.
+Start with the exact BEGIN line shown and finish with the exact END line shown.
+Copy both marker lines character-for-character, including every angle bracket,
+hyphen, letter, and run ID. Do not shorten, rename, or omit either marker.
+Keep QUESTION_TYPE, VOTE, and CONDITIONS on separate lines. Put your concise
+reasoning and answer after ANSWER:.
+
+{begin}
+QUESTION_TYPE: [YES_NO or OPEN]
+VOTE: [YES, NO, CONDITIONAL, or INFO]
+CONDITIONS: [none or a concise condition]
+ANSWER:
+Write your concise reasoning and answer here.
+{end}
 """
 
 
 def parse_agent_response(agent: str, text: str, run_id: str) -> AgentResult:
-    begin, end = result_markers(run_id)
-    start_at = text.casefold().rfind(begin.casefold())
-    if start_at < 0:
-        raise ValueError("MAGI result marker was not found in the app window text.")
-    body = text[start_at + len(begin) :]
-    end_at = body.casefold().find(end.casefold())
-    if end_at < 0:
-        raise ValueError("MAGI result is still incomplete.")
-    body = body[:end_at].strip()
-    if body.startswith("```"):
-        body = body.strip("`").strip()
+    _begin, end = result_markers(run_id)
+    header_matches = list(re.finditer(r"(?im)^\s*QUESTION_TYPE\s*:", text))
+    if not header_matches:
+        raise ValueError("MAGI result fields were not found in the app window text.")
 
-    header, separator, answer = body.partition("ANSWER:")
-    if not separator:
+    # Prefer the newest structured answer. If the model omitted its wrapper
+    # markers, the unique run-specific markers in the submitted prompt still
+    # let the runner identify this run while this parser salvages the answer.
+    body_start = header_matches[-1].start()
+    body = text[body_start:]
+    end_at = body.casefold().find(end.casefold())
+    if end_at >= 0:
+        body = body[:end_at]
+    body = body.strip()
+
+    answer_match = re.search(r"(?im)^\s*ANSWER\s*:\s*", body)
+    if not answer_match:
         raise ValueError("MAGI result is missing its ANSWER section.")
+    header = body[: answer_match.start()]
+    answer = body[answer_match.end() :]
 
     def field(label: str) -> str:
         match = re.search(rf"(?im)^\s*{re.escape(label)}\s*:\s*(.*?)\s*$", header)
@@ -141,22 +171,36 @@ def parse_agent_response(agent: str, text: str, run_id: str) -> AgentResult:
 
 
 def decide(results: dict[str, AgentResult]) -> Decision:
-    """Apply MAGI priority: error, info, no, conditional, unanimous yes."""
-    if any(result.error for result in results.values()) or len(results) < len(AGENTS):
+    """Apply MAGI priority while excluding agents blocked only by chat limits."""
+    if len(results) < len(AGENTS):
         return Decision("error", "One or more MAGI subsystems encountered an error.", results)
 
-    open_count = sum(result.question_type == "OPEN" for result in results.values())
-    required = math.ceil(len(results) / 2)
+    hard_errors = [
+        result for result in results.values()
+        if result.error and result.error_kind != "chat_limit"
+    ]
+    if hard_errors:
+        return Decision("error", "One or more MAGI subsystems encountered an error.", results)
+
+    voters = [result for result in results.values() if not result.error]
+    if len(voters) < 2:
+        return Decision(
+            "info",
+            "Too few available votes to form a verdict after chat limits.",
+            results,
+        )
+
+    open_count = sum(result.question_type == "OPEN" for result in voters)
+    required = math.ceil(len(voters) / 2)
     if open_count >= required:
         return Decision("info", "The question was not classified as yes/no.", results)
 
-    if any(result.vote == "NO" for result in results.values()):
+    if any(result.vote == "NO" for result in voters):
         return Decision("no", "At least one subsystem answered no.", results)
-    if any(result.vote == "CONDITIONAL" for result in results.values()):
+    if any(result.vote == "CONDITIONAL" for result in voters):
         return Decision("conditional", "At least one subsystem gave a conditional yes.", results)
-    if len(results) == len(AGENTS) and all(
-        result.question_type == "YES_NO" and result.vote == "YES"
-        for result in results.values()
+    if all(
+        result.question_type == "YES_NO" and result.vote == "YES" for result in voters
     ):
-        return Decision("yes", "All three subsystems gave an unconditional yes.", results)
+        return Decision("yes", "All available subsystems gave an unconditional yes.", results)
     return Decision("error", "The subsystem results did not form a complete vote.", results)

@@ -1,13 +1,14 @@
-"""Run the original MAGI Dash/React interface in a centered desktop window."""
+"""Run the fullscreen MAGI dashboard behind three tiled native AI windows."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import threading
+from contextlib import redirect_stderr, redirect_stdout
 
-from dash import dcc
-from dash.html import Div, Label
+from dash import dcc, no_update
+from dash.html import Button, Div, Label, Pre, Span
 from dash_extensions.enrich import ALL, MATCH, Dash, Input, Output, State, Trigger, callback
 from dash_local_react_components import load_react_component
 from werkzeug.serving import WSGIRequestHandler, make_server
@@ -30,6 +31,8 @@ Status = load_react_component(app, "components", "status.js")
 _lock = threading.RLock()
 _runs: dict[int, dict] = {}
 _active_run_id = 0
+_startup_tile_started = False
+_startup_tiles_done = threading.Event()
 
 
 def _initial_answer() -> dict:
@@ -50,6 +53,31 @@ def _answer_from_result(result: AgentResult, run_id: int) -> dict:
         "conditions": result.conditions or "",
         "response": result.answer or "",
     }
+
+
+def _terminal_snapshot(run_id: int, run: dict) -> str:
+    lines = [
+        "MAGI_SYS // COMMAND INTERFACE",
+        f"RUN:{run_id:04d}  STATE:{'PROCESSING' if run['running'] else run['status'].upper()}",
+        f"> {run['query']}",
+        "",
+    ]
+    for agent in AGENTS:
+        answer = run["answers"][agent]
+        if answer["id"] != run_id and run["running"]:
+            lines.append(f"{agent:<12} [RUNNING] waiting for response")
+        elif answer["error"]:
+            lines.append(f"{agent:<12} [ERROR] {answer['error']}")
+        elif answer["response"]:
+            lines.append(f"{agent:<12} [{answer['status'].upper()}] response received")
+        else:
+            lines.append(f"{agent:<12} [STANDBY] waiting for response")
+
+    for agent, detail in run["cleanup"].items():
+        lines.append(f"CLEANUP {agent:<12} {detail.upper()}")
+    if not run["running"]:
+        lines.extend(["", f"VERDICT> {run['status'].upper()}"])
+    return "\n".join(lines)
 
 
 def _record_event(run_id: int, event: dict) -> None:
@@ -101,6 +129,8 @@ def _record_event(run_id: int, event: dict) -> None:
 
 def _run_in_background(run_id: int, query: str) -> None:
     try:
+        if _startup_tile_started:
+            _startup_tiles_done.wait()
         run_question(query, callback=lambda event: _record_event(run_id, event))
     except Exception as error:
         with _lock:
@@ -129,35 +159,52 @@ def _run_in_background(run_id: int, query: str) -> None:
 app.layout = Div(
     className="system",
     children=[
-        Magi(id="magi", children=[
-            Header(side="left", title="質 問"),
-            Header(side="right", title="解 決"),
-            Status(id="status"),
-            WiseMan(
-                id={"type": "wise-man", "name": "melchior"},
-                name="melchior",
-                order_number=1,
-                personality=AGENTS["MELCHIOR-1"]["personality"],
-            ),
-            WiseMan(
-                id={"type": "wise-man", "name": "balthasar"},
-                name="balthasar",
-                order_number=2,
-                personality=AGENTS["BALTHASAR-2"]["personality"],
-            ),
-            WiseMan(
-                id={"type": "wise-man", "name": "casper"},
-                name="casper",
-                order_number=3,
-                personality=AGENTS["CASPER-3"]["personality"],
-            ),
-            Response(id="response", status="info"),
-        ]),
-        Div(className="input-container", children=[
-            Label("access code: "),
-            dcc.Input(id="key", autoComplete="off", type="password", value=""),
-            Label("question: "),
-            dcc.Input(id="query", type="text", value="", debounce=True, autoComplete="off", n_submit=0),
+        Div(className="left-black"),
+        Div(className="right-stack", children=[
+            Magi(id="magi", children=[
+                Header(side="left", title="質 問"),
+                Header(side="right", title="解 決"),
+                Status(id="status"),
+                WiseMan(
+                    id={"type": "wise-man", "name": "melchior"},
+                    name="melchior",
+                    order_number=1,
+                    personality=AGENTS["MELCHIOR-1"]["personality"],
+                ),
+                WiseMan(
+                    id={"type": "wise-man", "name": "balthasar"},
+                    name="balthasar",
+                    order_number=2,
+                    personality=AGENTS["BALTHASAR-2"]["personality"],
+                ),
+                WiseMan(
+                    id={"type": "wise-man", "name": "casper"},
+                    name="casper",
+                    order_number=3,
+                    personality=AGENTS["CASPER-3"]["personality"],
+                ),
+                Response(id="response", status="info"),
+            ]),
+            Div(className="cli-panel", children=[
+                Div(className="cli-heading", children=[
+                    Span("MAGI_SYS // COMMAND INTERFACE"),
+                    Span("LOCAL DESKTOP BRIDGE", className="cli-mode"),
+                ]),
+                Pre(id="cli-output", className="cli-output", children="MAGI_SYS // COMMAND INTERFACE\nAwaiting operator input..."),
+                Div(className="cli-input-row", children=[
+                    Label("MAGI>", htmlFor="query", className="cli-prompt"),
+                    dcc.Input(
+                        id="query", type="text", value="", debounce=False, autoComplete="off",
+                        n_submit=0, placeholder="Enter a question for the three subsystems...",
+                    ),
+                    Button("TRANSMIT", id="send-question", n_clicks=0, type="button"),
+                ]),
+                Div(className="cli-footer", children=[
+                    Label("ACCESS CODE", htmlFor="key"),
+                    dcc.Input(id="key", autoComplete="off", type="password", value=""),
+                    Span("Enter or TRANSMIT to begin a run", className="cli-help"),
+                ]),
+            ]),
         ]),
         Modal(id={"type": "modal", "name": "melchior"}, name="melchior"),
         Modal(id={"type": "modal", "name": "balthasar"}, name="balthasar"),
@@ -171,20 +218,22 @@ app.layout = Div(
 
 @callback(
     Output("question", "data"),
+    Output("query", "value"),
     Input("query", "n_submit"),
+    Input("send-question", "n_clicks"),
     State("query", "value"),
     State("question", "data"),
     prevent_initial_call=True,
 )
-def question(_submit_count: int, query: str, previous: dict):
+def question(_submit_count: int, _button_clicks: int, query: str, previous: dict):
     global _active_run_id
     query = (query or "").strip()
     if not query:
-        return previous
+        return previous, no_update
 
     with _lock:
         if _active_run_id and _runs.get(_active_run_id, {}).get("running"):
-            return previous
+            return previous, no_update
         run_id = int(previous["id"]) + 1
         prior_answers = (
             dict(_runs[previous["id"]]["answers"])
@@ -209,7 +258,7 @@ def question(_submit_count: int, query: str, previous: dict):
         name=f"magi-{run_id}",
         daemon=True,
     ).start()
-    return {"id": run_id, "query": query}
+    return {"id": run_id, "query": query}, ""
 
 
 @callback(
@@ -234,6 +283,9 @@ def response_question_id(question_data: dict):
     Output("response", "answer_id"),
     Output("status", "extention"),
     Output("annotated-question", "data"),
+    Output("cli-output", "children"),
+    Output("query", "disabled"),
+    Output("send-question", "disabled"),
     Input("poll", "n_intervals"),
     Input("question", "data"),
 )
@@ -242,17 +294,32 @@ def poll_run(_tick: int, question_data: dict):
         run = _runs.get(question_data["id"])
         if run is None:
             answers = [_initial_answer() for _ in AGENTS]
-            return answers, "info", 0, "????", {"id": 0, "query": "", "is_yes_or_no_question": False}
+            initial_run = {
+                "query": "", "answers": {name: _initial_answer() for name in AGENTS},
+                "status": "standby", "running": False, "cleanup": {},
+            }
+            return (
+                answers, "info", 0, "????", {"id": 0, "query": "", "is_yes_or_no_question": False},
+                _terminal_snapshot(0, initial_run), False, False,
+            )
         answers = [dict(run["answers"][name]) for name in AGENTS]
         status = run["status"] if run["status"] in {"error", "info", "no", "conditional", "yes"} else "info"
         answer_id = run["answer_id"]
         annotated = dict(run["annotated"])
+        snapshot = dict(run)
+        snapshot["answers"] = {name: dict(run["answers"][name]) for name in AGENTS}
+        snapshot["cleanup"] = dict(run["cleanup"])
+        is_running = run["running"]
 
     if annotated["id"] != question_data["id"]:
         extension = "????"
     else:
         extension = "7312" if annotated["is_yes_or_no_question"] else "3023"
-    return answers, status, answer_id, extension, annotated
+    return (
+        answers, status, answer_id, extension, annotated,
+        _terminal_snapshot(question_data["id"], snapshot),
+        is_running, is_running,
+    )
 
 
 @callback(
@@ -280,6 +347,7 @@ class _QuietRequestHandler(WSGIRequestHandler):
 
 
 def main() -> None:
+    global _startup_tile_started
     try:
         import webview
     except ImportError as error:
@@ -287,28 +355,36 @@ def main() -> None:
             "Install the MAGI desktop dependencies with: py -m pip install -r requirements.txt"
         ) from error
 
+    from magi import launch_and_tile_apps
+
     server = make_server("127.0.0.1", 0, app.server, threaded=True, request_handler=_QuietRequestHandler)
     threading.Thread(target=server.serve_forever, name="magi-web-server", daemon=True).start()
-    width, height = 1000, 660
-    try:
-        import ctypes
-        screen_width = ctypes.windll.user32.GetSystemMetrics(0)
-        screen_height = ctypes.windll.user32.GetSystemMetrics(1)
-        x = max(0, (screen_width - width) // 2)
-        y = max(0, (screen_height - height) // 2)
-    except Exception:
-        x, y = 120, 80
+
+    def open_ai_windows() -> None:
+        try:
+            with open(os.devnull, "w", encoding="utf-8") as sink:
+                with redirect_stdout(sink), redirect_stderr(sink):
+                    launch_and_tile_apps(fullscreen_layout=True)
+        except Exception:
+            pass
+        finally:
+            _startup_tiles_done.set()
+
+    def start_ai_windows(*_event_args) -> None:
+        global _startup_tile_started
+        if _startup_tile_started:
+            return
+        _startup_tile_started = True
+        threading.Thread(target=open_ai_windows, name="magi-open-ai-windows", daemon=True).start()
 
     try:
-        webview.create_window(
+        window = webview.create_window(
             "MAGI",
             f"http://127.0.0.1:{server.server_port}/",
-            width=width,
-            height=height,
-            x=x,
-            y=y,
-            resizable=True,
+            fullscreen=True,
+            on_top=False,
         )
+        window.events.shown += start_ai_windows
         webview.start(gui="edgechromium")
     finally:
         server.shutdown()

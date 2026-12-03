@@ -1,5 +1,5 @@
 html {
-    background: repeating-linear-gradient(45deg, rgb(0 0 0) 0px, rgb(0 0 0) 20px, #140b02 20px, #140b02 40px);
+    background: #030604;
     min-height: 100vh;
 }
 
@@ -251,7 +251,7 @@ body {
 .modal>.modal-header>.modal-title {
     flex: 1;
     padding: 5px;
-    background: repeating-linear-gradient(45deg, rgb(0 0 0) 0px, rgb(0 0 0) 10px, #211200 10px, #211200 20px);
+    background: #211200;
 }
 
 .modal>.modal-header>.close {
@@ -282,4 +282,244 @@ body {
     background: #1f1203;
     border: 2px solid #ff8d00;
     color: #ff8d00;
+}
+
+/* Full-screen operator dashboard. The original MAGI geometry and colors above
+   remain intact inside the upper-right viewport. */
+html,
+body,
+#react-entry-point,
+#_dash-app-content,
+#_dash-app-content>div {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+}
+
+html {
+    overflow: hidden;
+}
+
+body {
+    margin: 0;
+    overflow: hidden;
+    background: #030604;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+.system {
+    width: 100vw;
+    height: 100vh;
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-areas:
+        "left-black right-stack";
+    gap: 0;
+    overflow: hidden;
+    border: 0;
+    background: #000;
+    color: #b8e8c4;
+    font-family: "Lucida Console", Consolas, monospace;
+}
+
+.left-black {
+    grid-area: left-black;
+    width: 100%;
+    height: 100%;
+    background: #000;
+}
+
+.cli-panel {
+    min-width: 0;
+    min-height: 0;
+    border: 1px solid #277547;
+    background: rgb(0 0 0 / 92%);
+    box-shadow: inset 0 0 22px rgb(39 117 71 / 12%), 0 0 12px rgb(39 117 71 / 12%);
+}
+
+.cli-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 30px;
+    padding: 0 0 9px;
+    border-bottom: 1px solid #277547;
+    color: #ff8d00;
+    font-size: 12px;
+    letter-spacing: 0.12em;
+}
+
+.cli-mode {
+    color: #5b9b70;
+    font-size: 10px;
+    text-align: right;
+}
+
+.magi {
+    width: 100%;
+    height: auto;
+    min-width: 0;
+    min-height: 0;
+    aspect-ratio: 2 / 1;
+    align-self: start;
+    justify-self: stretch;
+    overflow: hidden;
+}
+
+.magi>.wise-man>.inner {
+    color: #000;
+}
+
+.right-stack {
+    grid-area: right-stack;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 0;
+    overflow: hidden;
+}
+
+.cli-panel {
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    padding: 10px 14px;
+    overflow: hidden;
+    border-color: #277547;
+}
+
+.cli-heading {
+    flex: 0 0 auto;
+    min-height: 25px;
+    padding-bottom: 7px;
+}
+
+.cli-output {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 8px 0;
+    overflow: auto;
+    color: #83bf91;
+    font: 11px/1.45 "Lucida Console", Consolas, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.cli-input-row {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.cli-prompt {
+    color: #ff8d00;
+    font-size: 12px;
+    font-weight: bold;
+}
+
+#query {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 36px;
+    padding: 7px 10px;
+    border: 1px solid #277547;
+    border-radius: 0;
+    outline: none;
+    background: #030805;
+    color: #d9f2df;
+    font: 12px "Lucida Console", Consolas, monospace;
+}
+
+#query:focus {
+    border-color: #ff8d00;
+    box-shadow: 0 0 8px rgb(255 141 0 / 25%);
+}
+
+#query::placeholder {
+    color: #526c59;
+}
+
+#send-question {
+    flex: 0 0 auto;
+    min-width: 112px;
+    height: 36px;
+    padding: 0 12px;
+    border: 1px solid #ff8d00;
+    border-radius: 0;
+    background: #180d02;
+    color: #ffae42;
+    font: bold 10px "Lucida Console", Consolas, monospace;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+}
+
+#send-question:hover:not(:disabled) {
+    background: #ff8d00;
+    color: #050403;
+}
+
+#send-question:disabled,
+#query:disabled {
+    opacity: 0.55;
+    cursor: wait;
+}
+
+.cli-footer {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 7px;
+    color: #5b9b70;
+    font-size: 9px;
+    letter-spacing: 0.06em;
+}
+
+#key {
+    width: 150px;
+    min-width: 80px;
+    height: 22px;
+    padding: 2px 6px;
+    border: 1px solid #285d3a;
+    border-radius: 0;
+    outline: none;
+    background: #030805;
+    color: #9dd6ac;
+    font: 10px "Lucida Console", Consolas, monospace;
+}
+
+.cli-help {
+    margin-left: auto;
+    color: #526c59;
+    text-align: right;
+}
+
+.modal {
+    z-index: 40;
+    max-width: min(60vw, 900px);
+    max-height: 80vh;
+    overflow: auto;
+}
+
+@media (max-width: 1050px) {
+    .system {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-height: 700px) {
+    .system { padding: 0; }
 }

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import time
 from ctypes import wintypes
-from pathlib import Path
 
 from pywinauto import Desktop
 
@@ -20,6 +19,7 @@ MAGI = {
 
 WINDOW_TIMEOUT = 20
 PAUSE_BETWEEN_LAUNCHES = 0.2
+_TILED_BOUNDS: dict[int, tuple[int, int, int, int]] = {}
 
 
 def get_work_area() -> tuple[int, int, int, int]:
@@ -30,6 +30,12 @@ def get_work_area() -> tuple[int, int, int, int]:
     ):
         raise ctypes.WinError()
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def get_screen_area() -> tuple[int, int, int, int]:
+    ctypes.windll.user32.SetProcessDPIAware()
+    user32 = ctypes.windll.user32
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
 def find_window(title: str, minimum_height: int = 0):
@@ -89,10 +95,29 @@ def place_window(window, x: int, y: int, width: int, height: int) -> None:
         width + left + right,
         height + top + bottom,
     )
+    _TILED_BOUNDS[window.handle] = (x, y, width, height)
 
 
-def launch_and_tile_apps() -> dict[str, int]:
-    area_x, area_y, area_width, area_height = get_work_area()
+def raise_window_without_focus(hwnd: int) -> None:
+    """Show an AI window above the fullscreen MAGI canvas without stealing focus."""
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    flags = 0x0001 | 0x0002 | 0x0010 | 0x0040  # NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+    if not user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(0), 0, 0, 0, 0, flags):
+        raise ctypes.WinError()
+
+
+def launch_and_tile_apps(
+    reserve_magi_half: bool = True,
+    fullscreen_layout: bool = False,
+) -> dict[str, int]:
+    area_x, area_y, area_width, area_height = (
+        get_screen_area() if fullscreen_layout else get_work_area()
+    )
     gemini_minimum_height = int(area_height * 0.4)
 
     for name, (title, app_id) in MAGI.items():
@@ -101,36 +126,64 @@ def launch_and_tile_apps() -> dict[str, int]:
             print(f"Reusing open {name} window.")
             continue
         print(f"Opening {name}...")
-        if name == "BALTHASAR-2":
-            gemini_exe = (
-                Path(os.environ.get("LOCALAPPDATA", ""))
-                / "Google"
-                / "Gemini"
-                / "Gemini.exe"
-            )
-            if gemini_exe.is_file():
-                subprocess.Popen([str(gemini_exe)])
-            else:
-                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
-        else:
-            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
+        # Launch the registered app entry point. Starting Gemini.exe directly
+        # can open its launcher/bootstrap window beside the real app window.
+        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
         time.sleep(PAUSE_BETWEEN_LAUNCHES)
 
-    column_width, extra_pixels = divmod(area_width, len(MAGI))
+    # The reference layout puts Claude across the top-left, with Gemini and
+    # ChatGPT side by side below it. The fullscreen MAGI canvas shows through
+    # as a black background if any AI window is unavailable.
+    ai_area_width = area_width // 2 if reserve_magi_half else area_width
+    if reserve_magi_half:
+        top_height = round(area_height * 0.37)
+        lower_y = area_y + top_height
+        lower_height = area_height - top_height
+        lower_left_width = ai_area_width // 2
+        target_bounds = {
+            "MELCHIOR-1": (area_x, area_y, ai_area_width, top_height),
+            "BALTHASAR-2": (area_x, lower_y, lower_left_width, lower_height),
+            "CASPER-3": (
+                area_x + lower_left_width,
+                lower_y,
+                ai_area_width - lower_left_width,
+                lower_height,
+            ),
+        }
+    else:
+        column_width = ai_area_width // len(MAGI)
+        target_bounds = {
+            name: (area_x + index * column_width, area_y, column_width, area_height)
+            for index, name in enumerate(MAGI)
+        }
     windows = {}
 
-    for index, (name, (title, _app_id)) in enumerate(MAGI.items()):
+    for name, (title, _app_id) in MAGI.items():
         minimum_height = gemini_minimum_height if name == "BALTHASAR-2" else 0
         window = wait_for_window(title, minimum_height)
         if window is None:
             print(f"Could not find a visible {title} window; it may still be starting.")
             continue
 
-        x = area_x + index * column_width + min(index, extra_pixels)
-        width = column_width + (1 if index < extra_pixels else 0)
-        place_window(window, x, area_y, width, area_height)
+        bounds = target_bounds[name]
+        place_window(window, *bounds)
         windows[name] = window.handle
-        print(f"{name} placed in column {index + 1}.")
+        print(f"{name} placed in its reference-layout region.")
+
+    # Some packaged apps finish their first-run UI after their window title
+    # appears and reapply a maximized placement. Tile a second time once all
+    # three windows have had a moment to finish opening.
+    time.sleep(0.8)
+    for name, (_title, _app_id) in MAGI.items():
+        hwnd = windows.get(name)
+        if hwnd is None:
+            continue
+        place_window(
+            Desktop(backend="win32").window(handle=hwnd),
+            *target_bounds[name],
+        )
+        if fullscreen_layout:
+            raise_window_without_focus(hwnd)
 
     return windows
 
@@ -157,30 +210,37 @@ def activate_window(hwnd: int, timeout: float = 4.0) -> None:
         root_handle = user32.GetAncestor(wintypes.HWND(foreground), 2) if foreground else 0
         root = getattr(root_handle, "value", root_handle) or 0  # GA_ROOT
         if foreground == hwnd or root == hwnd:
+            bounds = _TILED_BOUNDS.get(hwnd)
+            if bounds is not None:
+                place_window(Desktop(backend="win32").window(handle=hwnd), *bounds)
             return
         time.sleep(0.05)
     raise RuntimeError("Windows did not give the target app keyboard focus.")
 
 
 def inspect_ui(windows: dict[str, int]) -> None:
-    """Print relevant UI Automation controls without dumping chat history text."""
+    """Print actionable UIA metadata without dumping chat history text."""
     for name, hwnd in windows.items():
         print(f"\n=== {name} ===")
         for control in get_uia_window(hwnd).descendants():
             try:
                 info = control.element_info
-                control_name = (info.name or "").strip()
                 control_type = info.control_type
-                name_key = control_name.casefold()
-                relevant_button = control_type == "Button" and any(
-                    word in name_key
-                    for word in ("new chat", "new conversation", "more options", "delete")
-                )
-                if control_type in {"Edit", "Document"} or relevant_button:
-                    print(
-                        f"{control_type}: name={control_name!r}, "
-                        f"automation_id={(info.automation_id or '').strip()!r}"
-                    )
+                if control_type not in {
+                    "Button", "Hyperlink", "MenuItem", "Custom", "Edit", "Document"
+                }:
+                    continue
+                metadata = _control_metadata(control)
+                label = " | ".join(metadata)
+                if control_type in {"Edit", "Document"} or control_type in {
+                    "Button", "Hyperlink", "MenuItem"
+                } or any(word in label.casefold() for word in ("new", "chat", "menu", "navigation")):
+                    try:
+                        rect = control.rectangle()
+                        bounds = f"({rect.left},{rect.top},{rect.right},{rect.bottom})"
+                    except Exception:
+                        bounds = "(?)"
+                    print(f"{control_type} bounds={bounds}: {label}")
             except Exception:
                 continue
 
@@ -192,26 +252,124 @@ def accessible_name(control) -> str:
         return ""
 
 
-def start_fresh_chat(window) -> bool:
-    new_chat_buttons = []
-    for control in window.descendants(control_type="Button"):
-        name = accessible_name(control).casefold()
-        if name in {"new chat", "new conversation", "start new chat"} or name.startswith(
-            ("new chat ", "new conversation ", "start new chat ")
-        ):
-            new_chat_buttons.append(control)
-
-    if len(new_chat_buttons) == 1:
-        # Invoke the UIA control directly.  click_input() injects a mouse
-        # click at screen coordinates and can leave some Windows surfaces in
-        # a bad state when a window is maximized or moved between monitors.
-        button = new_chat_buttons[0]
+def _control_metadata(control) -> list[str]:
+    """Return UIA labels that may describe an icon-only control."""
+    try:
+        info = control.element_info
+    except Exception:
+        return []
+    metadata = []
+    for attribute in ("name", "automation_id", "help_text", "access_key", "class_name"):
         try:
-            button.iface_invoke.Invoke()
+            value = getattr(info, attribute, "")
+            if value:
+                value = " ".join(str(value).split())
+                if value and value not in metadata:
+                    metadata.append(value)
         except Exception:
-            button.invoke()
-        time.sleep(0.7)
+            continue
+    return metadata
+
+
+def _matches_action(control, phrases: tuple[str, ...]) -> bool:
+    metadata = _control_metadata(control)
+    words = " ".join(" ".join(metadata).casefold().split())
+    compact = "".join(character for character in words if character.isalnum())
+    return any(
+        phrase in words or "".join(character for character in phrase if character.isalnum()) in compact
+        for phrase in phrases
+    )
+
+
+def _ranked_action_controls(window, phrases: tuple[str, ...]):
+    action_types = {"Button", "Hyperlink", "MenuItem", "Custom", "Text"}
+    window_rect = window.rectangle()
+    controls = []
+    for control in window.descendants():
+        try:
+            if control.element_info.control_type not in action_types:
+                continue
+            if not _matches_action(control, phrases):
+                continue
+            if not control.is_visible() or not control.is_enabled():
+                continue
+            rect = control.rectangle()
+            if rect.width() <= 0 or rect.height() <= 0:
+                continue
+            metadata = _control_metadata(control)
+            label = " ".join(metadata).casefold()
+            automation_id = "".join(
+                character for character in str(getattr(control.element_info, "automation_id", "")).casefold()
+                if character.isalnum()
+            )
+            in_left_header = (
+                rect.left < window_rect.left + window_rect.width() * 0.45
+                and rect.top < window_rect.top + window_rect.height() * 0.35
+            )
+            score = 100 if in_left_header else 0
+            if any(phrase in label for phrase in phrases):
+                score += 20
+            if any("".join(ch for ch in phrase if ch.isalnum()) in automation_id for phrase in phrases):
+                score += 30
+            score -= max(0, rect.top - window_rect.top) / max(window_rect.height(), 1)
+            score -= max(0, rect.left - window_rect.left) / max(window_rect.width(), 1)
+            key = (
+                control.element_info.control_type,
+                tuple(metadata),
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+            )
+            if not any(existing[1] == key for existing in controls):
+                controls.append((score, key, control))
+        except Exception:
+            continue
+
+    return sorted(controls, key=lambda item: item[0], reverse=True)
+
+
+def _invoke_uia(control) -> bool:
+    try:
+        control.iface_invoke.Invoke()
         return True
+    except Exception:
+        try:
+            control.invoke()
+            return True
+        except Exception:
+            return False
+
+
+def _invoke_best_action(window, phrases: tuple[str, ...]) -> bool:
+    for _score, _key, control in _ranked_action_controls(window, phrases):
+        if _invoke_uia(control):
+            return True
+    return False
+
+
+def start_fresh_chat(window, agent: str | None = None) -> bool:
+    """Prepare the agent's new-chat view without injecting mouse input."""
+    if agent == "BALTHASAR-2":
+        # Gemini opens directly to a blank chat on its default screen.
+        return True
+
+    if agent == "CASPER-3":
+        # The ChatGPT desktop app documents Ctrl+Shift+O as New chat.
+        from pywinauto.keyboard import send_keys
+
+        send_keys("^+o")
+        time.sleep(0.6)
+        return True
+
+    new_chat_phrases = (
+        "new chat", "new conversation", "start new chat", "create new chat",
+        "start a new conversation",
+    )
+    if _invoke_best_action(window, new_chat_phrases):
+        time.sleep(0.5)
+        return True
+
     return False
 
 
@@ -244,15 +402,25 @@ def find_prompt_field(window):
     if not candidates:
         return None
 
-    best_score = max(score for score, _control, _name in candidates)
-    best = [item for item in candidates if item[0] == best_score]
-    if len(best) != 1:
-        labels = ", ".join(repr(name) for _score, _control, name in best)
-        raise RuntimeError(
-            f"Prompt field is ambiguous ({labels}). Run `py magi.py --inspect-ui` "
-            "to refine the app-specific selector."
-        )
-    return best[0][1]
+    window_rect = window.rectangle()
+    ranked = []
+    seen = set()
+    for score, control, name in candidates:
+        try:
+            rect = control.rectangle()
+            key = (name, rect.left, rect.top, rect.right, rect.bottom)
+            if key in seen:
+                continue
+            seen.add(key)
+            # Chat composers sit at the bottom of these apps; prefer them over
+            # equally labelled search or navigation fields.
+            lower_page = (rect.bottom - window_rect.top) / max(window_rect.height(), 1)
+            width_ratio = rect.width() / max(window_rect.width(), 1)
+            ranked.append((score + lower_page * 8 + width_ratio * 4, rect.bottom, rect.width(), control, name))
+        except Exception:
+            ranked.append((score, 0, 0, control, name))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return ranked[0][3]
 
 
 def click_claude_composer(hwnd: int) -> None:
@@ -300,11 +468,19 @@ def claude_limit_visible(window) -> bool:
         "usage limit",
         "limit reached",
         "you've reached your",
+        "you’ve reached your",
         "you have reached your",
         "out of messages",
         "out of credits",
         "no credits remaining",
         "usage resets",
+        "out of free messages",
+        "no free messages",
+        "free messages left",
+        "free message limit",
+        "free messages are used",
+        "you have no messages left",
+        "no messages remaining",
     )
     text = text.casefold()
     return any(phrase in text for phrase in limit_phrases)
@@ -347,21 +523,18 @@ def submit_prompt(
                     # Do not reset focus to the WebView root; Claude exposes
                     # no composer child in UI Automation on some builds.
                     activate_window(hwnd)
-            elif not reuse_chat and not start_fresh_chat(window):
-                raise RuntimeError("could not find a unique New Chat button")
-
-            prompt_field = find_prompt_field(window)
-            if prompt_field is None and name != "MELCHIOR-1":
+            elif not reuse_chat and not start_fresh_chat(window, name):
                 raise RuntimeError(
-                    "no accessible prompt field; run `py magi.py --inspect-ui`"
+                    "no accessible New chat action was found; run `py magi.py --inspect-ui`"
                 )
 
+            prompt_field = find_prompt_field(window)
             pyperclip.copy(prompt)
             activate_window(hwnd)
             if prompt_field is None:
-                # Claude's desktop deep link normally places focus in the new
-                # chat composer. Its WebView currently exposes no editable
-                # child control, so use that keyboard focus without a mouse.
+                # Some app WebViews hide the editor from UI Automation. Keep
+                # the focus established by the new-chat action and try the
+                # keyboard paste; the post-send text check verifies delivery.
                 pass
             else:
                 prompt_field.set_focus()
@@ -420,7 +593,7 @@ def main() -> int:
         return 2
 
     try:
-        windows = launch_and_tile_apps()
+        windows = launch_and_tile_apps(reserve_magi_half=False)
         if args.inspect_ui:
             inspect_ui(windows)
         elif args.prompt:

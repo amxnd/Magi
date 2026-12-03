@@ -1,3 +1,4 @@
+setuptools<81
 pywinauto>=0.6.8,<0.7
 pyperclip>=1.9,<2
 dash==2.9.3

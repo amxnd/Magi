@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
@@ -23,7 +24,15 @@ from magi import (
     launch_and_tile_apps,
     start_fresh_chat,
 )
-from magi_logic import AGENTS, AgentResult, Decision, build_agent_prompt, decide, parse_agent_response
+from magi_logic import (
+    AGENTS,
+    AgentResult,
+    ChatLimitError,
+    Decision,
+    build_agent_prompt,
+    decide,
+    parse_agent_response,
+)
 
 
 RESPONSE_TIMEOUT_SECONDS = 240
@@ -42,6 +51,73 @@ def _invoke(control) -> None:
         control.invoke()
 
 
+def _uia_labels(control) -> list[str]:
+    labels = [accessible_name(control)]
+    try:
+        info = control.element_info
+    except Exception:
+        return [label for label in labels if label]
+    for attribute in ("automation_id", "help_text", "access_key"):
+        try:
+            value = getattr(info, attribute, "")
+            if value:
+                labels.append(str(value))
+        except Exception:
+            continue
+    return [" ".join(label.split()).casefold() for label in labels if label]
+
+
+def _uia_matches(control, phrases: tuple[str, ...]) -> bool:
+    labels = _uia_labels(control)
+    for label in labels:
+        compact_label = re.sub(r"[^a-z0-9]+", "", label)
+        for phrase in phrases:
+            normalized_phrase = " ".join(phrase.casefold().split())
+            compact_phrase = re.sub(r"[^a-z0-9]+", "", normalized_phrase)
+            if label == normalized_phrase or label.startswith(normalized_phrase + " "):
+                return True
+            if compact_phrase and compact_phrase in compact_label:
+                return True
+    return False
+
+
+def _is_delete_action(control) -> bool:
+    exact_names = {
+        "delete", "delete chat", "delete conversation",
+        "remove chat", "remove conversation",
+    }
+    exact_ids = {
+        "deletebutton", "deletechat", "deletechatbutton",
+        "deleteconversation", "deleteconversationbutton",
+    }
+    for label in _uia_labels(control):
+        normalized = " ".join(label.split())
+        compact = re.sub(r"[^a-z0-9]+", "", normalized)
+        if normalized in exact_names or compact in exact_ids:
+            return True
+    return False
+
+
+def _control_rect(control):
+    try:
+        rect = control.rectangle()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+        return rect
+    except Exception:
+        return None
+
+
+def _unique_controls(controls):
+    unique = {}
+    for control in controls:
+        rect = _control_rect(control)
+        if rect is None:
+            continue
+        unique.setdefault((rect.left, rect.top, rect.right, rect.bottom), control)
+    return list(unique.values())
+
+
 def _find_current_prompt_field(window, agent: str):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
@@ -49,13 +125,10 @@ def _find_current_prompt_field(window, agent: str):
         if field is not None:
             return field
         time.sleep(0.4)
-    if agent == "MELCHIOR-1":
-        # The Claude WebView has been observed exposing only its root document.
-        # Opening claude://claude.ai/new usually focuses the composer; the
-        # post-send text check below prevents this fallback being reported as
-        # successful when focus was lost.
-        return None
-    raise RuntimeError("No accessible chat composer was found.")
+    # Some packaged WebViews expose only their root document. Preserve the
+    # focus from the new-chat action and let the post-send marker check decide
+    # whether the keyboard paste reached the composer.
+    return None
 
 
 def _submit_to_app(
@@ -72,7 +145,7 @@ def _submit_to_app(
 
     if agent == "MELCHIOR-1":
         if claude_limit_visible(window):
-            raise RuntimeError("Claude usage limit detected; Melchior could not run.")
+            raise ChatLimitError("Claude usage limit detected; Melchior could not run.")
         if not reuse_chat:
             os.startfile("claude://claude.ai/new")
             time.sleep(2.0)
@@ -83,8 +156,6 @@ def _submit_to_app(
             candidate = find_window("Claude")
             if candidate is not None:
                 hwnd = candidate.handle
-            if created_chats is not None:
-                created_chats[agent] = hwnd
             window = get_uia_window(hwnd)
             window.wait("visible enabled", timeout=15)
             # Preserve the deep link's composer focus. Activating the root
@@ -92,10 +163,11 @@ def _submit_to_app(
             # non-accessible WebView editor.
             activate_window(hwnd)
     elif not reuse_chat:
-        if not start_fresh_chat(window):
-            raise RuntimeError("Could not uniquely identify the New Chat control.")
-        if created_chats is not None:
-            created_chats[agent] = hwnd
+        if not start_fresh_chat(window, agent):
+            raise RuntimeError(
+                "No accessible New chat action was found; run `py magi.py --inspect-ui`."
+            )
+        # Gemini's default screen is already a blank new chat; do not navigate.
 
     prompt_field = _find_current_prompt_field(window, agent)
     pyperclip.copy(text)
@@ -115,7 +187,11 @@ def _submit_to_app(
     )
     until = time.monotonic() + 12
     while time.monotonic() < until:
+        if agent == "MELCHIOR-1" and claude_limit_visible(window):
+            raise ChatLimitError("Claude usage limit detected; Melchior could not run.")
         if marker in accessible_window_text(window).casefold():
+            if created_chats is not None and not reuse_chat:
+                created_chats[agent] = hwnd
             return hwnd
         time.sleep(0.5)
     raise RuntimeError("Prompt was not visible in the chat after Enter.")
@@ -127,79 +203,208 @@ def _poll_result(agent: str, hwnd: int, run_id: str) -> AgentResult:
     begin = f"<<<MAGI-{run_id}-BEGIN>>>".casefold()
     end = f"<<<MAGI-{run_id}-END>>>".casefold()
     last_text = ""
+    unmarked_signature = None
+    stable_unmarked_polls = 0
 
     while time.monotonic() < deadline:
         last_text = accessible_window_text(window)
         if agent == "MELCHIOR-1" and claude_limit_visible(window):
-            raise RuntimeError("Claude usage limit appeared while generating.")
+            raise ChatLimitError("Claude usage limit appeared while generating.")
         lower = last_text.casefold()
-        if begin in lower and end in lower:
-            try:
-                return parse_agent_response(agent, last_text, run_id)
-            except ValueError:
-                # The submitted user prompt includes a blank result template
-                # with the same markers. Ignore that copy until the assistant
-                # has emitted a parseable result block.
-                newest_begin = lower.rfind(begin)
-                first_begin = lower.find(begin)
-                newest_end = lower.find(end, newest_begin + len(begin))
-                is_second_block = newest_begin > first_begin
-                if is_second_block and newest_end >= 0:
-                    raise
+        try:
+            candidate = parse_agent_response(agent, last_text, run_id)
+        except ValueError:
+            candidate = None
+
+        if candidate is not None:
+            headers = list(re.finditer(r"(?im)^\s*QUESTION_TYPE\s*:", lower))
+            header_at = headers[-1].start() if headers else -1
+            first_begin = lower.find(begin)
+            newest_begin = lower.rfind(begin, 0, header_at) if header_at >= 0 else -1
+            has_answer_markers = (
+                newest_begin > first_begin
+                and lower.find(end, header_at) >= 0
+            )
+            if has_answer_markers:
+                return candidate
+
+            # Recover a structured answer when a model omits its wrapper
+            # markers. Wait for several identical polls so streamed text is
+            # not mistaken for a completed answer.
+            signature = (
+                candidate.question_type,
+                candidate.vote,
+                candidate.conditions,
+                candidate.answer,
+            )
+            if signature == unmarked_signature:
+                stable_unmarked_polls += 1
+            else:
+                unmarked_signature = signature
+                stable_unmarked_polls = 0
+            if stable_unmarked_polls >= 3:
+                return candidate
+        else:
+            unmarked_signature = None
+            stable_unmarked_polls = 0
         time.sleep(POLL_INTERVAL_SECONDS)
 
-    if begin in last_text.casefold():
-        raise TimeoutError("The response started but did not finish before timeout.")
-    raise TimeoutError("No response marker appeared before timeout.")
+    raise TimeoutError(
+        "No complete, parseable MAGI result appeared before timeout."
+    )
 
 
-def _delete_run_chat(agent: str, hwnd: int) -> str:
-    """Best-effort deletion, guarded by a unique current-chat menu control."""
+def _delete_run_chat(agent: str, hwnd: int, run_id: str) -> str:
+    """Delete only the current run's chat through its UI Automation menus."""
     try:
         window = get_uia_window(hwnd)
         window.set_focus()
-        rect = window.rectangle()
-        options = []
-        for control in window.descendants(control_type="Button"):
-            label = accessible_name(control).casefold().strip()
-            if label not in {"more options", "chat options", "conversation options"}:
-                continue
-            try:
-                bounds = control.rectangle()
-                in_header_right = (
-                    bounds.top < rect.top + rect.height() * 0.24
-                    and bounds.left > rect.left + rect.width() * 0.65
-                )
-                if in_header_right:
-                    options.append(control)
-            except Exception:
-                continue
-        if len(options) != 1:
-            return "kept: current-chat delete menu was not uniquely exposed"
+        window_rect = window.rectangle()
+        menu_phrases = (
+            "more options", "more actions", "chat options", "conversation options",
+            "chat menu", "conversation menu", "more",
+        )
+        action_types = {"Button", "MenuItem", "Hyperlink", "Custom"}
 
-        _invoke(options[0])
-        time.sleep(0.35)
-        delete_items = []
-        for control in window.descendants():
-            label = accessible_name(control).casefold().strip()
-            if label in {"delete", "delete chat", "delete conversation"}:
-                delete_items.append(control)
+        def collect(phrases, control_types, region=None):
+            found = []
+            for control in window.descendants():
+                try:
+                    if control.element_info.control_type not in control_types:
+                        continue
+                    if not control.is_visible() or not control.is_enabled():
+                        continue
+                    if not _uia_matches(control, phrases):
+                        continue
+                    bounds = _control_rect(control)
+                    if bounds is None or (region is not None and not region(bounds)):
+                        continue
+                    found.append(control)
+                except Exception:
+                    continue
+            return _unique_controls(found)
+
+        def header_right(bounds):
+            return (
+                bounds.top < window_rect.top + window_rect.height() * 0.32
+                and bounds.left > window_rect.left + window_rect.width() * 0.52
+            )
+
+        def selected_chat_row():
+            rows = []
+            for control in window.descendants():
+                try:
+                    if control.element_info.control_type not in {"ListItem", "TreeItem", "DataItem"}:
+                        continue
+                    if not control.is_visible() or not control.is_enabled():
+                        continue
+                    try:
+                        selected = control.is_selected()
+                    except Exception:
+                        selected = bool(getattr(control.element_info, "is_selected", False))
+                    if selected:
+                        rows.append(control)
+                except Exception:
+                    continue
+            rows = _unique_controls(rows)
+            return rows[0] if len(rows) == 1 else None
+
+        def selected_row_menu(row):
+            row_rect = _control_rect(row)
+            if row_rect is None:
+                return None
+
+            def inside_row(bounds):
+                return (
+                    bounds.top >= row_rect.top - 3
+                    and bounds.bottom <= row_rect.bottom + 3
+                    and bounds.left >= row_rect.left + row_rect.width() * 0.5
+                )
+
+            controls = collect(menu_phrases, action_types, inside_row)
+            return controls[0] if len(controls) == 1 else None
+
+        menu_buttons = collect(menu_phrases, action_types, header_right)
+        menu_button = menu_buttons[0] if len(menu_buttons) == 1 else None
+        selected_row = selected_chat_row()
+        if menu_button is None:
+            menu_button = selected_row_menu(selected_row) if selected_row else None
+
+        if menu_button is None:
+            # ChatGPT, Gemini, and Claude can expose deletion from the selected
+            # history row instead of the active-chat header. Reveal that pane
+            # through the accessible top-left navigation action, then retry.
+            nav_phrases = (
+                "main menu", "navigation menu", "open menu", "menu",
+                "toggle sidebar", "open sidebar", "show sidebar", "open navigation",
+            )
+            def upper_left(bounds):
+                return (
+                    bounds.left < window_rect.left + window_rect.width() * 0.45
+                    and bounds.top < window_rect.top + window_rect.height() * 0.3
+                )
+            nav_buttons = collect(nav_phrases, {"Button", "MenuItem", "Custom"}, upper_left)
+            if nav_buttons:
+                # Prefer the control with the most specific navigation label.
+                nav_buttons.sort(
+                    key=lambda control: max(
+                        (len(label) for label in _uia_labels(control)), default=0
+                    ),
+                    reverse=True,
+                )
+                if len(nav_buttons) == 1 or max(
+                    (len(label) for label in _uia_labels(nav_buttons[0])), default=0
+                ) > max((len(label) for label in _uia_labels(nav_buttons[1])), default=0):
+                    _invoke(nav_buttons[0])
+                    time.sleep(0.3)
+                    selected_row = selected_chat_row()
+                    menu_button = selected_row_menu(selected_row) if selected_row else None
+
+        if menu_button is not None:
+            _invoke(menu_button)
+            time.sleep(0.35)
+        elif selected_row is not None:
+            # On apps that show row actions only on hover, use the row's
+            # keyboard context menu instead of injecting a mouse click.
+            selected_row.set_focus()
+            send_keys("+{F10}")
+            time.sleep(0.35)
+        else:
+            return f"kept: {agent} did not expose the current chat's options menu"
+
+        delete_phrases = ("delete chat", "delete conversation", "delete")
+        delete_items = [
+            control for control in collect(delete_phrases, action_types)
+            if _is_delete_action(control)
+        ]
         if len(delete_items) != 1:
-            return "kept: delete action was not uniquely exposed"
+            return f"kept: {agent} did not expose one current-chat Delete action"
 
         _invoke(delete_items[0])
-        time.sleep(0.4)
-        confirmations = []
-        for control in window.descendants(control_type="Button"):
-            label = accessible_name(control).casefold().strip()
-            if label in {"delete", "delete chat", "delete conversation"}:
-                confirmations.append(control)
-        if len(confirmations) == 1:
-            _invoke(confirmations[0])
+        confirmed = False
+        confirmation_deadline = time.monotonic() + 1.5
+        while time.monotonic() < confirmation_deadline:
+            confirmations = [
+                control for control in collect(delete_phrases, {"Button"})
+                if _is_delete_action(control)
+            ]
+            if len(confirmations) == 1:
+                _invoke(confirmations[0])
+                confirmed = True
+                break
+            if len(confirmations) > 1:
+                break
+            time.sleep(0.2)
+
+        marker = f"<<<MAGI-{run_id}-BEGIN>>>".casefold()
+        deadline = time.monotonic() + 2.5
+        while marker in accessible_window_text(window).casefold() and time.monotonic() < deadline:
+            time.sleep(0.25)
+        if marker not in accessible_window_text(window).casefold():
             return "deleted"
-        # Some apps delete immediately after the menu action; a fresh-chat
-        # control or changed title is not treated as proof either way.
-        return "delete requested; confirmation could not be verified"
+        if confirmed:
+            return "delete confirmed; app still exposes the old chat text"
+        return "delete requested; unable to verify the chat disappeared"
     except Exception as error:
         return f"kept: {error}"
 
@@ -218,7 +423,7 @@ def run_question(
         # in this GUI path rather than letting a print interrupt the run.
         with open(os.devnull, "w", encoding="utf-8") as sink:
             with redirect_stdout(sink), redirect_stderr(sink):
-                windows = launch_and_tile_apps()
+                windows = launch_and_tile_apps(fullscreen_layout=True)
     except Exception as error:
         results = {
             agent: AgentResult(agent=agent, error=f"Could not launch apps: {error}")
@@ -246,6 +451,11 @@ def run_question(
                 agent, hwnd, prompt, reuse_chat, created_chats
             )
             _emit(callback, "agent", agent=agent, status="submitted")
+        except ChatLimitError as error:
+            results[agent] = AgentResult(
+                agent=agent, error=str(error), error_kind="chat_limit"
+            )
+            _emit(callback, "agent", agent=agent, status="error", detail=str(error))
         except Exception as error:
             results[agent] = AgentResult(agent=agent, error=str(error))
             _emit(callback, "agent", agent=agent, status="error", detail=str(error))
@@ -258,6 +468,11 @@ def run_question(
             result = _poll_result(agent, hwnd, run_id)
             results[agent] = result
             _emit(callback, "agent", agent=agent, status="complete", result=result)
+        except ChatLimitError as error:
+            results[agent] = AgentResult(
+                agent=agent, error=str(error), error_kind="chat_limit"
+            )
+            _emit(callback, "agent", agent=agent, status="error", detail=str(error))
         except Exception as error:
             results[agent] = AgentResult(agent=agent, error=str(error))
             _emit(callback, "agent", agent=agent, status="error", detail=str(error))
@@ -267,7 +482,7 @@ def run_question(
     # invoked when the active chat's header menu and delete action are unique.
     if not reuse_chat:
         for agent, hwnd in created_chats.items():
-            cleanup = _delete_run_chat(agent, hwnd)
+            cleanup = _delete_run_chat(agent, hwnd, run_id)
             _emit(callback, "cleanup", agent=agent, detail=cleanup)
 
     decision = decide(results)
